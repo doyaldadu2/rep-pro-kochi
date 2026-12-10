@@ -23,6 +23,9 @@ let score = 0;
 let opponentScore = 0;
 let seconds = 60;
 let timer = null;
+let countdownTimer = null;
+let countingEnabled = false;
+let practiceMode = false;
 let stream = null;
 let pose = null;
 let cameraSetupPromise = null;
@@ -387,14 +390,23 @@ $('#playerName').onkeydown = (event) => { if (event.key === 'Enter') { event.tar
 $('#roundLength').onchange = (event) => { if (!timer) { seconds = Number(event.target.value); scoreUI(); } };
 function state(text) { $('#roundState').textContent = text; }
 function send(data) { if (conn?.open) { try { conn.send(data); } catch {} } }
+function roundResultText(ownScore, rivalScore) {
+  if (ownScore === rivalScore) return `DRAW · ${ownScore}–${rivalScore}`;
+  return ownScore > rivalScore
+    ? `YOU WIN · ${ownScore}–${rivalScore}`
+    : `RIVAL WINS · ${rivalScore}–${ownScore}`;
+}
 
 async function finish(notifyOpponent = true) {
-  clearInterval(timer); timer = null; roundLive = false;
+  clearInterval(timer); timer = null;
+  clearInterval(countdownTimer); countdownTimer = null;
+  countingEnabled = false; practiceMode = false; roundLive = false;
   localReady = false; rivalReady = false;
-  $('#startMatch').disabled = false;
+  $('#startMatch').disabled = Boolean(autoMatchId);
   $('#startMatch').textContent = online ? 'READY UP ↗' : 'Play again';
-  const outcome = score > opponentScore ? 'YOU WIN / WELL PLAYED' : score === opponentScore ? 'ROUND DRAW / EVEN MATCH' : 'ROUND OVER / RUN IT BACK';
+  const outcome = roundResultText(score, opponentScore);
   state(outcome);
+  toast(outcome);
   if (notifyOpponent) send({ type:'finish', score, opponentScore });
   try {
     const result = await api('/api/sessions', { method:'POST', body:JSON.stringify({ playerId, reps:score, rivalReps:opponentScore, duration:Number($('#roundLength').value), official:online, opponentName:$('#rivalName').textContent }) });
@@ -408,19 +420,24 @@ async function finish(notifyOpponent = true) {
   if (autoMatchId) await endAutoMatch();
 }
 function startClock() {
-  if (timer) return;
+  if (timer || countdownTimer) return;
   roundLive = true;
+  practiceMode = false;
+  countingEnabled = false;
   seconds = Number($('#roundLength').value);
   score = 0; opponentScore = 0; phase = 'up'; scoreUI();
   $('#startMatch').disabled = true;
   let countdown = 3;
   state(`Get ready… ${countdown}`);
-  const countdownTimer = setInterval(() => {
+  countdownTimer = setInterval(() => {
     countdown--;
     if (countdown > 0) state(`Get ready… ${countdown}`);
     else {
       clearInterval(countdownTimer);
+      countdownTimer = null;
+      if (!roundLive) return;
       state('GO! Push-ups count now');
+      countingEnabled = true;
       $('#startMatch').textContent = 'Round in progress';
       timer = setInterval(() => {
         seconds--;
@@ -457,7 +474,9 @@ $('#startMatch').onclick = async () => {
   startClock();
 };
 function resetRound(notifyOpponent = true) {
-  clearInterval(timer); timer = null; roundLive = false;
+  clearInterval(timer); timer = null;
+  clearInterval(countdownTimer); countdownTimer = null;
+  countingEnabled = false; practiceMode = false; roundLive = false;
   localReady = false; rivalReady = false;
   score = 0; opponentScore = 0; seconds = Number($('#roundLength').value);
   $('#startMatch').disabled = false; $('#startMatch').textContent = online ? 'READY UP ↗' : 'START ROUND ↗';
@@ -466,14 +485,15 @@ function resetRound(notifyOpponent = true) {
 }
 $('#resetMatch').onclick = () => resetRound();
 function pushRep() {
-  if (!stream || !pose) return;
+  if (!stream || !pose || !countingEnabled) return;
   score++; scoreUI();
-  if (roundLive) send({ type:'score', score });
-  else state(`Practice tracking · ${score} reps`);
+  if (roundLive && !practiceMode) send({ type:'score', score });
+  else if (practiceMode) state(`Practice tracking · ${score} reps`);
   if (score % 5 === 0) toast(`${score} reps — keep it going!`);
 }
 $('#practiceBtn').onclick = () => {
-  roundLive = true; state('Practice active · tap to add a sample rep'); toast('Practice mode started');
+  roundLive = true; practiceMode = true; countingEnabled = true;
+  state('Practice active · tap to add a sample rep'); toast('Practice mode started');
   $('#practiceBtn').textContent = '＋ Add practice rep';
   $('#practiceBtn').onclick = () => { score++; scoreUI(); state('Practice rep added'); };
 };
@@ -703,7 +723,8 @@ function wireConnection(connection) {
       else {
         localReady = false; rivalReady = false;
         $('#startMatch').disabled = false; $('#startMatch').textContent = 'READY UP ↗';
-        state(opponentScore > score ? 'Rival wins this round' : opponentScore === score ? 'Round draw' : 'You win this round');
+        const outcome = roundResultText(score, opponentScore);
+        state(outcome); toast(outcome);
       }
     }
     if (message.type === 'ready') {
