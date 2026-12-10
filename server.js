@@ -43,7 +43,12 @@ function isSupabaseUrl(value) {
 }
 const SUPABASE_CONFIGURED = isSupabaseUrl(SUPABASE_URL) && isPublicSupabaseKey(SUPABASE_KEY);
 const MIME = { '.html':'text/html; charset=utf-8', '.css':'text/css; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.mjs':'text/javascript; charset=utf-8', '.json':'application/json; charset=utf-8', '.svg':'image/svg+xml', '.png':'image/png', '.gif':'image/gif', '.mp4':'video/mp4', '.task':'application/octet-stream', '.wasm':'application/wasm' };
-const DEV_ORIGINS = new Set(['http://127.0.0.1:5500', 'http://localhost:5500']);
+function isLocalDevOrigin(value) {
+  try {
+    const origin = new URL(value);
+    return origin.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(origin.hostname);
+  } catch { return false; }
+}
 let db = { players: {}, sessions: [] };
 let writes = Promise.resolve();
 const waitingPlayers = new Map();
@@ -146,7 +151,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   try {
     const origin = req.headers.origin;
-    if (DEV_ORIGINS.has(origin)) {
+    if (isLocalDevOrigin(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, POST, OPTIONS');
@@ -221,7 +226,9 @@ const server = http.createServer(async (req, res) => {
         current.lastSeen = now;
         return sendJson(res, 200, { status:'searching' });
       }
-      const opponent = [...waitingPlayers.values()].sort((a,b) => a.queuedAt-b.queuedAt)[0];
+      const opponent = [...waitingPlayers.values()]
+        .filter(waiting => waiting.id !== playerId)
+        .sort((a,b) => a.queuedAt-b.queuedAt)[0];
       if (!opponent) {
         waitingPlayers.set(playerId, { id:playerId, name, queuedAt:now, lastSeen:now });
         return sendJson(res, 200, { status:'searching' });

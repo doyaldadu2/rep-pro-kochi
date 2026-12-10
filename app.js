@@ -25,6 +25,7 @@ let seconds = 60;
 let timer = null;
 let stream = null;
 let pose = null;
+let cameraSetupPromise = null;
 let raf = 0;
 let phase = 'up';
 let lastRep = 0;
@@ -39,6 +40,8 @@ let peer = null;
 let conn = null;
 let role = '';
 let online = false;
+let localReady = false;
+let rivalReady = false;
 let roundLive = false;
 let leaderboard = [];
 let currentPeriod = 'week';
@@ -51,6 +54,8 @@ let matchSearchStartedAt = 0;
 let autoMatchId = '';
 let matchConnectTimeout = null;
 let suppressPeerCloseNotice = false;
+const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1']);
+const PRODUCTION_API_ORIGIN = 'https://rep-pro-kochi.onrender.com';
 const cameraTabId = crypto.randomUUID();
 const cameraChannel = 'BroadcastChannel' in window ? new BroadcastChannel('rep-pro-camera') : null;
 cameraChannel?.addEventListener('message', (event) => {
@@ -61,7 +66,7 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
 }
 async function api(url, options = {}) {
-  const apiOrigin = location.port === '5500' ? 'http://127.0.0.1:4174' : '';
+  const apiOrigin = LOCAL_DEV_HOSTS.has(location.hostname) ? PRODUCTION_API_ORIGIN : '';
   const headers = { 'Content-Type':'application/json', ...(options.headers || {}) };
   if (supabaseClient) {
     const { data } = await supabaseClient.auth.getSession();
@@ -385,8 +390,9 @@ function send(data) { if (conn?.open) { try { conn.send(data); } catch {} } }
 
 async function finish(notifyOpponent = true) {
   clearInterval(timer); timer = null; roundLive = false;
+  localReady = false; rivalReady = false;
   $('#startMatch').disabled = false;
-  $('#startMatch').textContent = 'Play again';
+  $('#startMatch').textContent = online ? 'READY UP ↗' : 'Play again';
   const outcome = score > opponentScore ? 'YOU WIN / WELL PLAYED' : score === opponentScore ? 'ROUND DRAW / EVEN MATCH' : 'ROUND OVER / RUN IT BACK';
   state(outcome);
   if (notifyOpponent) send({ type:'finish', score, opponentScore });
@@ -424,16 +430,41 @@ function startClock() {
     }
   }, 700);
 }
-$('#startMatch').onclick = () => {
-  if (role === 'join') { send({ type:'ready' }); state('Waiting for host to start…'); }
-  else { send({ type:'start', duration:Number($('#roundLength').value) }); startClock(); }
+function startOnlineRound() {
+  if (role !== 'host' || !online || !localReady || !rivalReady || roundLive || timer) return;
+  send({ type:'start', duration:Number($('#roundLength').value) });
+  startClock();
+}
+$('#startMatch').onclick = async () => {
+  if (timer || roundLive) return;
+  if (matchSearchActive) { state('Wait for a rival before starting the round'); return; }
+  if ((autoMatchId || peer) && !online) { state('Connecting to your rival…'); return; }
+  if (!await setupCamera()) {
+    state('Camera access is needed to start the round');
+    roomNotice('Allow camera access, then tap Start Round again.');
+    return;
+  }
+  if (online) {
+    if (localReady) return;
+    localReady = true;
+    send({ type:'ready' });
+    $('#startMatch').disabled = true;
+    $('#startMatch').textContent = 'READY · WAITING';
+    state(role === 'host' ? 'Ready · waiting for your rival' : 'Ready · waiting for the host');
+    if (role === 'host' && rivalReady) startOnlineRound();
+    return;
+  }
+  startClock();
 };
-$('#resetMatch').onclick = () => {
+function resetRound(notifyOpponent = true) {
   clearInterval(timer); timer = null; roundLive = false;
+  localReady = false; rivalReady = false;
   score = 0; opponentScore = 0; seconds = Number($('#roundLength').value);
-  $('#startMatch').disabled = false; $('#startMatch').textContent = 'Start round';
-  state('Ready when you are'); scoreUI(); send({ type:'reset', duration:seconds });
-};
+  $('#startMatch').disabled = false; $('#startMatch').textContent = online ? 'READY UP ↗' : 'START ROUND ↗';
+  state('Ready when you are'); scoreUI();
+  if (notifyOpponent) send({ type:'reset', duration:seconds });
+}
+$('#resetMatch').onclick = () => resetRound();
 function pushRep() {
   if (!stream || !pose) return;
   score++; scoreUI();
@@ -458,12 +489,17 @@ function loadPeer() {
   });
 }
 function roomNotice(text) { $('#roomNotice').textContent = text; }
+function lockOnlineActions(locked) {
+  $('#findRival').disabled = locked;
+  $('#createRoom').disabled = locked;
+  $('#joinRoom').disabled = locked;
+}
 function setMatchSearchActive(active) {
   matchSearchActive = active;
   $('#findRival').hidden = active;
   $('#cancelSearch').hidden = !active;
-  $('#createRoom').disabled = active;
-  $('#joinRoom').disabled = active;
+  lockOnlineActions(active || Boolean(autoMatchId) || online || Boolean(peer));
+  $('#startMatch').disabled = active;
 }
 function stopMatchPolling() {
   clearInterval(matchPollTimer);
@@ -498,12 +534,17 @@ function closeCurrentPeer() {
   }
   online = false;
   role = '';
+  localReady = false;
+  rivalReady = false;
 }
 async function endAutoMatch() {
   if (!autoMatchId) return;
   await leaveAutoMatch();
   closeCurrentPeer();
   $('#connection').textContent = '● PRACTICE RIVAL';
+  $('#startMatch').disabled = false;
+  $('#startMatch').textContent = 'START ROUND ↗';
+  lockOnlineActions(false);
   roomNotice('Duel complete. Find another rival or create a room.');
 }
 async function failAutoMatch(message) {
@@ -511,20 +552,30 @@ async function failAutoMatch(message) {
   await leaveAutoMatch();
   closeCurrentPeer();
   $('#connection').textContent = '● PRACTICE RIVAL';
+  $('#startMatch').disabled = false;
+  $('#startMatch').textContent = 'START ROUND ↗';
+  lockOnlineActions(false);
   roomNotice(`${message} Find another rival or use a room code.`);
 }
 async function connectAutoMatch(match) {
   if (!match?.id || !match?.peerId || !match?.opponent) {
     roomNotice('Match details were incomplete. Search again or use a room code.');
     $('#connection').textContent = '● PRACTICE RIVAL';
+    lockOnlineActions(false);
     return;
   }
   autoMatchId = match.id;
   role = match.role;
+  lockOnlineActions(true);
+  $('#startMatch').disabled = true;
+  $('#startMatch').textContent = 'Connecting…';
   const rivalName = String(match.opponent.name || 'Rival').slice(0,20);
   $('#rivalName').textContent = rivalName;
   $('#connection').textContent = '● MATCH FOUND';
-  roomNotice(`Matched with ${rivalName}. Connecting…`);
+  if (!stream || !pose) void setupCamera();
+  roomNotice(stream && pose
+    ? `Matched with ${rivalName}. Camera is ready; connecting…`
+    : `Matched with ${rivalName}. Connecting… camera will be required before Ready.`);
   try {
     const Peer = await loadPeer();
     closeCurrentPeer();
@@ -565,26 +616,31 @@ async function pollMatchmaking(generation) {
       if (!matchSearchActive || generation !== matchSearchGeneration) return;
       if (result.status === 'matched') return await acceptQueuedMatch(result.match, generation);
     }
+    if (result.status !== 'searching') throw new Error('The matchmaking queue returned an unexpected status. Try searching again.');
     const waited = Math.floor((Date.now() - matchSearchStartedAt) / 1000);
-    roomNotice(`Searching online for a rival · ${waited}s · keep this screen open.`);
+    roomNotice(waited < 60
+      ? `Searching online for a rival · ${waited}s · keep this screen open.`
+      : `No rival yet · ${waited}s. Keep searching or share this link with another signed-in player.`);
   } catch (error) {
     if (generation === matchSearchGeneration) {
       stopMatchPolling();
       setMatchSearchActive(false);
       $('#connection').textContent = '● PRACTICE RIVAL';
+      lockOnlineActions(false);
       roomNotice(`Match search failed: ${error.message}. Try again or use a room code.`);
     }
   } finally { matchPollInFlight = false; }
 }
 async function startMatchmaking() {
-  if (matchSearchActive) return;
+  if (matchSearchActive || autoMatchId || online || peer) return;
   if (!authSession || !playerId) { roomNotice('Sign in before finding a rival.'); return; }
-  if (online || timer) { roomNotice('Finish the current round before searching for another rival.'); return; }
+  if (timer || roundLive) { roomNotice('Finish the current round before searching for another rival.'); return; }
   const generation = ++matchSearchGeneration;
   matchSearchStartedAt = Date.now();
   setMatchSearchActive(true);
   $('#connection').textContent = '● SEARCHING';
-  roomNotice('Searching online for the next available rival…');
+  roomNotice('Camera starting · searching for another signed-in player…');
+  void setupCamera();
   try {
     const result = await api('/api/matchmaking/join', { method:'POST', body:JSON.stringify({ name:$('#playerName').value.trim() || me }) });
     if (!matchSearchActive || generation !== matchSearchGeneration) {
@@ -592,54 +648,97 @@ async function startMatchmaking() {
       return;
     }
     if (result.status === 'matched') return await acceptQueuedMatch(result.match, generation);
+    if (result.status !== 'searching') throw new Error('The matchmaking queue did not accept the search. Try again.');
     matchPollTimer = setInterval(() => { void pollMatchmaking(generation); }, 1500);
   } catch (error) {
     if (generation === matchSearchGeneration) {
       setMatchSearchActive(false);
       $('#connection').textContent = '● PRACTICE RIVAL';
+      lockOnlineActions(false);
       roomNotice(`Could not join matchmaking: ${error.message}`);
     }
   }
 }
 $('#findRival').onclick = startMatchmaking;
 $('#cancelSearch').onclick = cancelMatchSearch;
+$('#shareInvite').onclick = async () => {
+  const inviteUrl = LOCAL_DEV_HOSTS.has(location.hostname) ? PRODUCTION_API_ORIGIN : location.origin;
+  try {
+    await navigator.clipboard.writeText(inviteUrl);
+    roomNotice('Live invite link copied. Your rival must sign in and tap Find a Rival.');
+    toast('Invite link copied');
+  } catch {
+    window.prompt('Copy this live invite link and send it to your rival:', inviteUrl);
+  }
+};
 function wireConnection(connection) {
   conn = connection;
   connection.on('open', () => {
     clearTimeout(matchConnectTimeout);
     matchConnectTimeout = null;
     online = true;
+    localReady = false; rivalReady = false;
+    lockOnlineActions(true);
+    $('#startMatch').disabled = false;
+    $('#startMatch').textContent = 'READY UP ↗';
     $('#connection').textContent = '● CONNECTED';
-    roomNotice('Connected! Both players should enable camera and tap Ready.');
-    state('Opponent connected · camera setup is local');
+    roomNotice(stream && pose
+      ? 'Connected · camera ready. Both players tap Ready to begin.'
+      : 'Connected · tap Ready to enable your camera and begin.');
+    state('Both players get ready, then tap Ready');
     send({ type:'hello', name:me });
   });
   connection.on('data', (message) => {
     if (!message || typeof message !== 'object') return;
     if (message.type === 'hello') { $('#rivalName').textContent = String(message.name || 'Rival').slice(0,20); roomNotice(`${$('#rivalName').textContent} joined the duel`); }
     if (message.type === 'score') { opponentScore = Math.max(0, Number(message.score) || 0); scoreUI(); }
-    if (message.type === 'start' && role === 'join') { seconds = Number(message.duration) || 60; $('#roundLength').value = seconds; startClock(); }
-    if (message.type === 'reset') $('#resetMatch').click();
+    if (message.type === 'start' && role === 'join') {
+      if (!localReady) { roomNotice('Your rival is ready. Tap Ready to join the round.'); return; }
+      seconds = Number(message.duration) || 60; $('#roundLength').value = seconds; startClock();
+    }
+    if (message.type === 'reset') resetRound(false);
     if (message.type === 'finish') {
       opponentScore = Math.max(0, Number(message.score) || 0); scoreUI();
       if (roundLive) void finish(false);
-      else state(opponentScore > score ? 'Rival wins this round' : opponentScore === score ? 'Round draw' : 'You win this round');
+      else {
+        localReady = false; rivalReady = false;
+        $('#startMatch').disabled = false; $('#startMatch').textContent = 'READY UP ↗';
+        state(opponentScore > score ? 'Rival wins this round' : opponentScore === score ? 'Round draw' : 'You win this round');
+      }
     }
-    if (message.type === 'ready') toast('Your rival is ready!');
+    if (message.type === 'ready') {
+      rivalReady = true;
+      if (role === 'host' && localReady) startOnlineRound();
+      else {
+        toast('Your rival is ready!');
+        state(role === 'host' ? 'Rival is ready · tap Ready to start' : 'Host is ready · tap Ready to join');
+      }
+    }
   });
   connection.on('close', () => {
     if (suppressPeerCloseNotice) { suppressPeerCloseNotice = false; return; }
     const wasAutoMatched = Boolean(autoMatchId);
-    online = false;
+    localReady = false; rivalReady = false;
+    closeCurrentPeer();
     $('#connection').textContent = '● PRACTICE RIVAL';
+    $('#startMatch').disabled = false;
+    $('#startMatch').textContent = 'Start round';
+    lockOnlineActions(false);
     if (wasAutoMatched) void leaveAutoMatch();
     state('Rival disconnected · scores remain on this device');
     roomNotice('Connection closed. You can find another rival or return to practice.');
     $('#startMatch').disabled = false;
   });
-  connection.on('error', () => roomNotice('Connection interrupted. Rejoin or use practice mode.'));
+  connection.on('error', () => {
+    roomNotice('Connection interrupted. Rejoin or use practice mode.');
+    if (autoMatchId) void failAutoMatch('The rival connection was interrupted.');
+    else { closeCurrentPeer(); lockOnlineActions(false); }
+  });
 }
 $('#createRoom').onclick = async () => {
+  if (matchSearchActive || autoMatchId || online || peer) return;
+  lockOnlineActions(true);
+  void setupCamera();
   try {
     const Peer = await loadPeer();
     role = 'host';
@@ -648,55 +747,83 @@ $('#createRoom').onclick = async () => {
     roomNotice('Creating room…');
     peer.on('open', () => { roomNotice(`Room code: ${code} · Share this code with your rival.`); navigator.clipboard?.writeText(code).then(() => toast('Room code copied')).catch(() => {}); });
     peer.on('connection', wireConnection);
-    peer.on('error', (error) => roomNotice(`Room setup failed: ${error.type || 'connection error'}`));
-  } catch (error) { roomNotice(`${error.message} · Start a local practice duel instead.`); }
+    peer.on('error', (error) => {
+      roomNotice(`Room setup failed: ${error.type || 'connection error'}`);
+      closeCurrentPeer(); lockOnlineActions(false);
+    });
+  } catch (error) { roomNotice(`${error.message} · Start a local practice duel instead.`); closeCurrentPeer(); lockOnlineActions(false); }
 };
 $('#joinRoom').onclick = async () => {
+  if (matchSearchActive || autoMatchId || online || peer) return;
   const code = prompt('Enter the 6-character room code');
   if (!code) return;
+  lockOnlineActions(true);
+  void setupCamera();
   try {
     const Peer = await loadPeer(); role = 'join'; peer = new Peer();
     peer.on('open', () => { const connection = peer.connect(`rep-pro-${code.trim().toLowerCase()}`, { reliable:true }); wireConnection(connection); roomNotice('Connecting to room…'); });
-    peer.on('error', (error) => roomNotice(`Could not join that room: ${error.type || 'check the code and try again'}`));
-  } catch (error) { roomNotice(error.message); }
+    peer.on('error', (error) => {
+      roomNotice(`Could not join that room: ${error.type || 'check the code and try again'}`);
+      closeCurrentPeer(); lockOnlineActions(false);
+    });
+  } catch (error) { roomNotice(error.message); closeCurrentPeer(); lockOnlineActions(false); }
 };
 
 let detectorBusy = false;
 async function setupCamera() {
-  if (!navigator.mediaDevices?.getUserMedia) { $('#cameraStatus').textContent = 'Camera needs HTTPS or localhost. Use Practice for now.'; return; }
-  let setupStage = 'camera start';
-  try {
-    elbowSamples = [];
-    shoulderLevelSamples = [];
-    downShoulderLevel = null;
-    phase = 'up';
-    lastRep = 0;
-    cameraChannel?.postMessage({ type:'claim', tabId:cameraTabId });
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:'user', width:{ ideal:640 }, height:{ ideal:480 } }, audio:false });
-    const video = $('#camera'); video.srcObject = stream; video.style.display = 'block'; await video.play();
-    $('#cameraStatus').textContent = 'Loading on-device pose model…'; $('#cameraStatus').classList.add('ready');
-    setupStage = 'MediaPipe runtime';
-    const { FilesetResolver, PoseLandmarker } = await import('@mediapipe/tasks-vision');
-    setupStage = 'local MediaPipe WASM files';
-    const wasmPath = new URL('./node_modules/@mediapipe/tasks-vision/wasm/', import.meta.url).href;
-    const vision = await FilesetResolver.forVisionTasks(wasmPath);
-    setupStage = 'pretrained pose model';
-    const modelPath = new URL('./pose_landmarker_lite.task', import.meta.url).href;
-    const modelCheck = await fetch(modelPath, { method:'HEAD' });
-    if (!modelCheck.ok) throw new Error(`Model file returned HTTP ${modelCheck.status}`);
-    pose = await PoseLandmarker.createFromOptions(vision, { baseOptions:{ modelAssetPath:modelPath }, runningMode:'VIDEO', numPoses:1, minPoseDetectionConfidence:.55, minTrackingConfidence:.55 });
-    $('#cameraStatus').textContent = 'Ready · get side-on in a plank with your full body visible'; detect();
-  } catch (error) {
-    stopCamera(); $('#cameraStatus').classList.remove('ready');
-    console.error('Rep Pro camera setup failed:', setupStage, error);
-    $('#cameraStatus').textContent = error.name === 'NotAllowedError'
-      ? 'Camera permission denied. Allow camera access for this localhost site, then try again.'
-      : error.name === 'NotReadableError'
-        ? 'Camera is busy in another app or tab. Rep Pro asked its other tabs to release it; close other camera apps and retry.'
-        : `Setup failed at ${setupStage} (${error.name || 'Error'}): ${error.message || 'Unknown error'}`;
-    toast('Camera setup failed');
+  if (stream && pose) return true;
+  if (cameraSetupPromise) return cameraSetupPromise;
+  const button = $('#setupCamera');
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $('#cameraStatus').textContent = 'Camera needs HTTPS or localhost. Use the secure app link and try again.';
+    return false;
   }
+  let setupStage = 'camera start';
+  const start = async () => {
+    try {
+      button.disabled = true;
+      button.textContent = 'STARTING CAMERA…';
+      elbowSamples = [];
+      shoulderLevelSamples = [];
+      downShoulderLevel = null;
+      phase = 'up';
+      lastRep = 0;
+      cameraChannel?.postMessage({ type:'claim', tabId:cameraTabId });
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:'user', width:{ ideal:640 }, height:{ ideal:480 } }, audio:false });
+      const video = $('#camera'); video.srcObject = stream; video.style.display = 'block'; await video.play();
+      $('#cameraStatus').textContent = 'Loading on-device pose model…'; $('#cameraStatus').classList.add('ready');
+      setupStage = 'MediaPipe runtime';
+      const { FilesetResolver, PoseLandmarker } = await import('@mediapipe/tasks-vision');
+      setupStage = 'local MediaPipe WASM files';
+      const wasmPath = new URL('./node_modules/@mediapipe/tasks-vision/wasm/', import.meta.url).href;
+      const vision = await FilesetResolver.forVisionTasks(wasmPath);
+      setupStage = 'pretrained pose model';
+      const modelPath = new URL('./pose_landmarker_lite.task', import.meta.url).href;
+      const modelCheck = await fetch(modelPath, { method:'HEAD' });
+      if (!modelCheck.ok) throw new Error(`Model file returned HTTP ${modelCheck.status}`);
+      pose = await PoseLandmarker.createFromOptions(vision, { baseOptions:{ modelAssetPath:modelPath }, runningMode:'VIDEO', numPoses:1, minPoseDetectionConfidence:.55, minTrackingConfidence:.55 });
+      $('#cameraStatus').textContent = 'Ready · get side-on in a plank with your full body visible';
+      button.textContent = 'CAMERA READY ✓';
+      detect();
+      return true;
+    } catch (error) {
+      stopCamera();
+      console.error('Rep Pro camera setup failed:', setupStage, error);
+      $('#cameraStatus').textContent = error.name === 'NotAllowedError'
+        ? 'Camera permission denied. Allow camera access for this site, then tap Enable Camera again.'
+        : error.name === 'NotReadableError'
+          ? 'Camera is busy in another app or tab. Rep Pro asked its other tabs to release it; close other camera apps and retry.'
+          : `Setup failed at ${setupStage} (${error.name || 'Error'}): ${error.message || 'Unknown error'}`;
+      toast('Camera setup failed');
+      return false;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  cameraSetupPromise = start();
+  try { return await cameraSetupPromise; }
+  finally { cameraSetupPromise = null; }
 }
 function drawPose(landmarks) {
   const video = $('#camera'), canvas = $('#poseCanvas'), ctx = canvas.getContext('2d');
@@ -806,7 +933,14 @@ function detect() {
   raf = requestAnimationFrame(detect);
 }
 $('#setupCamera').onclick = setupCamera;
-function stopCamera() { cancelAnimationFrame(raf); stream?.getTracks().forEach((track) => track.stop()); stream = null; pose?.close?.(); pose = null; elbowSamples = []; shoulderLevelSamples = []; downShoulderLevel = null; $('#camera').style.display = 'none'; $('#poseCanvas').style.display = 'none'; }
+function stopCamera() {
+  cancelAnimationFrame(raf);
+  stream?.getTracks().forEach((track) => track.stop()); stream = null;
+  pose?.close?.(); pose = null; elbowSamples = []; shoulderLevelSamples = []; downShoulderLevel = null;
+  $('#camera').style.display = 'none'; $('#poseCanvas').style.display = 'none';
+  $('#cameraStatus').textContent = 'CAMERA OFF'; $('#cameraStatus').classList.remove('ready');
+  $('#setupCamera').textContent = 'ENABLE CAMERA ↗'; $('#setupCamera').disabled = false;
+}
 window.addEventListener('pagehide', () => {
   stopCamera();
   const queueAction = matchSearchActive ? 'cancel' : autoMatchId ? 'leave' : '';
