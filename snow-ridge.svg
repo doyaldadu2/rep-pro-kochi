@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 32" preserveAspectRatio="none">
+ <defs><linearGradient id="snow" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#fff"/><stop offset=".72" stop-color="#f5f7f5"/><stop offset="1" stop-color="#d9dfdc"/></linearGradient></defs>
+ <path d="M0 18 Q10 14 20 17 Q31 10 42 16 Q53 12 63 17 Q77 9 89 16 Q105 13 118 17 Q134 8 149 15 Q162 12 177 16 Q191 9 205 15 Q223 12 238 16 Q253 8 269 16 Q284 11 300 17 Q316 8 332 15 Q348 12 362 17 Q380 7 395 15 Q412 10 426 16 Q442 12 458 17 Q472 8 489 15 Q506 12 521 17 Q539 9 553 16 Q570 11 585 17 Q600 8 617 15 Q634 12 650 16 Q666 8 681 16 Q697 12 713 17 Q728 8 745 15 Q762 11 778 17 Q794 8 810 16 Q828 12 843 17 Q860 7 875 15 Q891 11 907 17 Q924 8 940 16 Q958 11 973 17 L1000 14 L1000 32 L0 32Z" fill="url(#snow)"/>
+ <path d="M0 26 Q180 23 365 27 T730 26 T1000 25" fill="none" stroke="#fff" stroke-opacity=".9" stroke-width="2"/>
+</svg>

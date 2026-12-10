@@ -1,0 +1,16 @@
+{
+  "name": "rep-pro-holiday-duel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Camera-based push-up duel prototype",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^1.3.0",
+    "@supabase/supabase-js": "2.120.0"
+  }
+}
